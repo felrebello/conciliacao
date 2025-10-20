@@ -1,26 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Settings, Plus, Trash2, Save } from 'lucide-react';
-import { supabase } from '../lib/supabase';
-
-type OperatorConfig = {
-  id: string;
-  company_id: string;
-  operator_name: string;
-  card_brand?: string;
-  payment_method: string;
-  expected_fee_percent: number;
-  settlement_days: number;
-  created_at: Date | string;
-};
-
-type ReconciliationConfig = {
-  id: string;
-  company_id: string;
-  cash_tolerance_percent: number;
-  date_window_days: number;
-  created_at: Date | string;
-  updated_at: Date | string;
-};
+import { firestoreService, OperatorConfig, ReconciliationConfig } from '../lib/firebase';
 
 type ConfigPanelProps = {
   companyId: string;
@@ -48,34 +28,26 @@ export default function ConfigPanel({ companyId }: ConfigPanelProps) {
     try {
       setLoading(true);
 
-      const { data: operators, error: opError } = await supabase
-        .from('operator_configs')
-        .select('*')
-        .eq('company_id', companyId);
+      // Carregar configurações de operadoras
+      const operators = await firestoreService.getOperatorConfigs(companyId);
+      setOperatorConfigs(operators);
 
-      if (opError) throw opError;
-      if (operators) {
-        setOperatorConfigs(operators);
-      }
-
-      const { data: reconConfig, error: reconError } = await supabase
-        .from('reconciliation_configs')
-        .select('*')
-        .eq('company_id', companyId)
-        .maybeSingle();
-
-      if (reconError) throw reconError;
+      // Carregar configuração de reconciliação
+      const reconConfig = await firestoreService.getReconciliationConfig(companyId);
 
       if (reconConfig) {
         setReconciliationConfig(reconConfig);
       } else {
+        // Configuração padrão se não existir
         setReconciliationConfig({
           id: '',
           company_id: companyId,
+          card_date_tolerance_days: 2,
+          pix_date_tolerance_days: 2,
           cash_tolerance_percent: 2.0,
-          date_window_days: 2,
-          created_at: new Date(),
-          updated_at: new Date()
+          auto_reconcile: false,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString()
         });
       }
     } catch (error) {
@@ -92,16 +64,15 @@ export default function ConfigPanel({ companyId }: ConfigPanelProps) {
     }
 
     try {
-      const { data: newConfig, error } = await supabase
-        .from('operator_configs')
-        .insert([{
-          company_id: companyId,
-          ...newOperator,
-        }])
-        .select()
-        .single();
-
-      if (error) throw error;
+      const newConfig = await firestoreService.createOperatorConfig({
+        company_id: companyId,
+        operator_name: newOperator.operator_name,
+        card_brand: newOperator.card_brand || undefined,
+        payment_method: newOperator.payment_method,
+        expected_fee_percent: newOperator.expected_fee_percent,
+        settlement_days: newOperator.settlement_days,
+        created_at: new Date().toISOString()
+      });
 
       setOperatorConfigs([...operatorConfigs, newConfig]);
 
@@ -124,12 +95,7 @@ export default function ConfigPanel({ companyId }: ConfigPanelProps) {
     if (!confirm('Tem certeza que deseja remover esta configuração?')) return;
 
     try {
-      const { error } = await supabase
-        .from('operator_configs')
-        .delete()
-        .eq('id', configId);
-
-      if (error) throw error;
+      await firestoreService.deleteOperatorConfig(configId);
       setOperatorConfigs(operatorConfigs.filter(c => c.id !== configId));
       alert('Configuração removida!');
     } catch (error) {
@@ -145,31 +111,29 @@ export default function ConfigPanel({ companyId }: ConfigPanelProps) {
       setSaving(true);
 
       if (reconciliationConfig.id) {
-        const { error } = await supabase
-          .from('reconciliation_configs')
-          .update({
+        // Atualizar configuração existente
+        await firestoreService.updateReconciliationConfig(
+          reconciliationConfig.id,
+          {
             cash_tolerance_percent: reconciliationConfig.cash_tolerance_percent,
-            date_window_days: reconciliationConfig.date_window_days,
+            card_date_tolerance_days: reconciliationConfig.card_date_tolerance_days,
+            pix_date_tolerance_days: reconciliationConfig.pix_date_tolerance_days,
+            auto_reconcile: reconciliationConfig.auto_reconcile,
             updated_at: new Date().toISOString()
-          })
-          .eq('id', reconciliationConfig.id);
-
-        if (error) throw error;
+          }
+        );
       } else {
-        const { data, error } = await supabase
-          .from('reconciliation_configs')
-          .insert([{
-            company_id: companyId,
-            cash_tolerance_percent: reconciliationConfig.cash_tolerance_percent,
-            date_window_days: reconciliationConfig.date_window_days
-          }])
-          .select()
-          .single();
-
-        if (error) throw error;
-        if (data) {
-          setReconciliationConfig(data);
-        }
+        // Criar nova configuração
+        const newConfig = await firestoreService.createReconciliationConfig({
+          company_id: companyId,
+          cash_tolerance_percent: reconciliationConfig.cash_tolerance_percent,
+          card_date_tolerance_days: reconciliationConfig.card_date_tolerance_days,
+          pix_date_tolerance_days: reconciliationConfig.pix_date_tolerance_days,
+          auto_reconcile: reconciliationConfig.auto_reconcile,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString()
+        });
+        setReconciliationConfig(newConfig);
       }
 
       alert('Configurações de conciliação salvas!');
@@ -227,22 +191,60 @@ export default function ConfigPanel({ companyId }: ConfigPanelProps) {
 
             <div>
               <label className="block text-sm font-medium text-gray-700 mb-2">
-                Janela de Dias para Conciliação
+                Janela de Dias para Cartão
               </label>
               <input
                 type="number"
-                value={reconciliationConfig.date_window_days}
+                value={reconciliationConfig.card_date_tolerance_days}
                 onChange={(e) =>
                   setReconciliationConfig({
                     ...reconciliationConfig,
-                    date_window_days: parseInt(e.target.value)
+                    card_date_tolerance_days: parseInt(e.target.value)
                   })
                 }
                 className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
               />
               <p className="text-sm text-gray-500 mt-1">
-                Quantidade de dias para buscar transações correspondentes (ex: D a D+2)
+                Dias para buscar transações de cartão (ex: D a D+2)
               </p>
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-2">
+                Janela de Dias para PIX
+              </label>
+              <input
+                type="number"
+                value={reconciliationConfig.pix_date_tolerance_days}
+                onChange={(e) =>
+                  setReconciliationConfig({
+                    ...reconciliationConfig,
+                    pix_date_tolerance_days: parseInt(e.target.value)
+                  })
+                }
+                className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+              />
+              <p className="text-sm text-gray-500 mt-1">
+                Dias para buscar transações PIX (geralmente 0 ou 1)
+              </p>
+            </div>
+
+            <div className="flex items-center">
+              <input
+                type="checkbox"
+                id="auto_reconcile"
+                checked={reconciliationConfig.auto_reconcile}
+                onChange={(e) =>
+                  setReconciliationConfig({
+                    ...reconciliationConfig,
+                    auto_reconcile: e.target.checked
+                  })
+                }
+                className="w-4 h-4 text-blue-600 border-gray-300 rounded focus:ring-blue-500"
+              />
+              <label htmlFor="auto_reconcile" className="ml-2 text-sm text-gray-700">
+                Conciliação automática após upload
+              </label>
             </div>
 
             <button

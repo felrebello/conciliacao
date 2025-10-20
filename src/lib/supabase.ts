@@ -1,6 +1,4 @@
-
-// Firebase-backed shim with a Supabase-like interface
-import { initializeApp } from "firebase/app";
+import { initializeApp } from 'firebase/app';
 import {
   getFirestore,
   collection,
@@ -9,52 +7,51 @@ import {
   getDoc,
   setDoc,
   addDoc,
-  updateDoc,
   deleteDoc,
-  query as fsQuery,
+  query,
   where,
-} from "firebase/firestore";
-import { getAuth } from "firebase/auth";
-import { getStorage } from "firebase/storage";
+  orderBy,
+  Timestamp,
+} from 'firebase/firestore';
+import { getAuth } from 'firebase/auth';
+import { getStorage } from 'firebase/storage';
 
-// ---- Types (mirror original) ----
+// ==================== TIPOS ====================
 export type Company = {
   id: string;
   name: string;
-  cnpj?: string | null;
-  created_at?: string;
-  updated_at?: string;
+  created_at: string;
 };
 
-export type OperatorConfig = {
+export type Batch = {
   id: string;
   company_id: string;
-  operator_name: string;
-  card_brand?: string | null;
-  payment_method: string;
-  expected_fee_percent: number;
-  settlement_days: number;
-  created_at?: string;
+  filename: string;
+  file_type: string;
+  source_type: string;
+  status: string;
+  uploaded_at: string;
 };
 
 export type Transaction = {
   id: string;
-  company_id: string;
   batch_id: string;
-  transaction_date: string; // ISO
+  company_id: string;
+  transaction_date: string;
+  transaction_time: string;
   gross_value: number;
   fee_value: number;
   net_value: number;
   payment_method: string;
-  card_brand?: string | null;
-  nsu?: string | null;
-  authorization?: string | null;
-  operator?: string | null;
-  description?: string | null;
-  txid?: string | null;
+  card_brand?: string;
+  nsu?: string;
+  authorization_code?: string;
+  operator_name?: string;
+  cashier_id?: string;
+  description?: string;
+  txid?: string;
   reconciliation_status: string;
-  notes?: string | null;
-  created_at?: string;
+  notes?: string;
 };
 
 export type ReconciliationConfig = {
@@ -64,10 +61,11 @@ export type ReconciliationConfig = {
   pix_date_tolerance_days: number;
   cash_tolerance_percent: number;
   auto_reconcile: boolean;
-  created_at?: string;
-  updated_at?: string;
+  created_at: string;
+  updated_at: string;
 };
 
+// ==================== CONFIGURAÇÃO ====================
 const firebaseConfig = {
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
   authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
@@ -77,159 +75,226 @@ const firebaseConfig = {
   appId: import.meta.env.VITE_FIREBASE_APP_ID,
 };
 
+// Validação
+Object.entries(firebaseConfig).forEach(([key, value]) => {
+  if (!value) {
+    console.error(`❌ Variável Firebase ausente: ${key}`);
+  }
+});
+
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app);
 export const auth = getAuth(app);
 export const storage = getStorage(app);
 
-// Helpers
+console.log('✅ Firebase inicializado com sucesso!');
+
+// ==================== HELPER ====================
 const nowISO = () => new Date().toISOString();
-type Rows = Record<string, any>[];
 
-function sortBy<T extends Record<string, any>>(arr: T[], field: string, ascending: boolean) {
-  return arr.sort((a, b) => {
-    if (a[field] === b[field]) return 0;
-    if (a[field] == null) return 1;
-    if (b[field] == null) return -1;
-    if (a[field] < b[field]) return ascending ? -1 : 1;
-    return ascending ? 1 : -1;
-  });
-}
+// ==================== QUERY BUILDER ====================
+class FirestoreQueryBuilder {
+  private tableName: string;
+  private constraints: any[] = [];
+  private orderConstraint: { field: string; dir: 'asc' | 'desc' } | null = null;
+  private shouldSelect: boolean = false;
 
-// ---- Supabase-like Query Builder (subset) ----
-class QueryBuilder {
-  private _table: string;
-  private _filters: { field: string; op: any; value: any }[] = [];
-  private _order: { field: string; ascending: boolean } | null = null;
-
-  constructor(table: string) {
-    this._table = table;
+  constructor(tableName: string) {
+    this.tableName = tableName;
   }
 
-  // Only equality supported for now
   eq(field: string, value: any) {
-    this._filters.push({ field, op: "==", value });
+    this.constraints.push(where(field, '==', value));
     return this;
   }
 
-  order(field: string, opts?: { ascending?: boolean }) {
-    this._order = { field, ascending: opts?.ascending !== false };
-    return this;
+  select(columns = '*') {
+    this.shouldSelect = true;
+    // Retorna um PromiseLike que pode ser awaited
+    return {
+      order: (field: string, options?: { ascending?: boolean }) => {
+        this.orderConstraint = {
+          field,
+          dir: options?.ascending === false ? 'desc' : 'asc',
+        };
+        return this.executeSelect();
+      },
+      then: (resolve: any, reject: any) => {
+        return this.executeSelect().then(resolve, reject);
+      },
+      catch: (reject: any) => {
+        return this.executeSelect().catch(reject);
+      }
+    };
   }
 
-  async select(_columns = "*"): Promise<{ data: Rows | null; error: any }> {
+  private async executeSelect(): Promise<{ data: any[] | null; error: any }> {
     try {
-      // Build Firestore query
-      let q: any = fsQuery(collection(db, this._table));
-      for (const f of this._filters) {
-        q = fsQuery(q, where(f.field, f.op, f.value));
-      }
-      const snap = await getDocs(q);
-      let rows: Rows = snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }));
+      const collectionRef = collection(db, this.tableName);
+      let q = query(collectionRef, ...this.constraints);
 
-      if (this._order) {
-        rows = sortBy(rows, this._order.field, this._order.ascending);
+      if (this.orderConstraint) {
+        q = query(q, orderBy(this.orderConstraint.field, this.orderConstraint.dir));
       }
 
-      return { data: rows, error: null };
-    } catch (e) {
-      console.error("select error", e);
-      return { data: null, error: e };
+      const snapshot = await getDocs(q);
+      const data = snapshot.docs.map((doc) => ({
+        id: doc.id,
+        ...doc.data(),
+      }));
+
+      return { data, error: null };
+    } catch (error: any) {
+      console.error('Erro no select:', error);
+      return { data: null, error };
     }
   }
 
-  async single(): Promise<{ data: Record<string, any> | null; error: any }> {
-    const res = await this.select("*");
-    const first = res.data && res.data[0] ? res.data[0] : null;
-    return { data: first, error: res.error };
+  insert(payload: any | any[]) {
+    const items = Array.isArray(payload) ? payload : [payload];
+    
+    const executeInsert = async () => {
+      const collectionRef = collection(db, this.tableName);
+      const results = [];
+
+      try {
+        for (const item of items) {
+          const docData = {
+            ...item,
+            created_at: item.created_at || nowISO(),
+            updated_at: nowISO(),
+          };
+          const docRef = await addDoc(collectionRef, docData);
+          results.push({ id: docRef.id, ...docData });
+        }
+
+        return { data: results, error: null };
+      } catch (error: any) {
+        console.error('Erro no insert:', error);
+        return { data: null, error };
+      }
+    };
+
+    return {
+      select: (columns = '*') => {
+        return {
+          single: async () => {
+            const result = await executeInsert();
+            return {
+              data: result.data && result.data[0] ? result.data[0] : null,
+              error: result.error,
+            };
+          },
+          then: async (resolve: any, reject: any) => {
+            try {
+              const result = await executeInsert();
+              resolve(result);
+            } catch (error) {
+              reject(error);
+            }
+          },
+        };
+      },
+      then: async (resolve: any, reject: any) => {
+        try {
+          const result = await executeInsert();
+          resolve(result);
+        } catch (error) {
+          reject(error);
+        }
+      },
+    };
   }
 
-  async insert(payload: Rows | Record<string, any>): Promise<{ data: Rows | null; error: any }> {
+  update(payload: any) {
+    return {
+      eq: (field: string, value: any) => {
+        this.constraints.push(where(field, '==', value));
+        return this.executeUpdate(payload);
+      },
+      then: (resolve: any, reject: any) => {
+        return this.executeUpdate(payload).then(resolve, reject);
+      },
+    };
+  }
+
+  private async executeUpdate(payload: any): Promise<{ data: any[] | null; error: any }> {
     try {
-      const rows = Array.isArray(payload) ? payload : [payload];
-      const inserted: Rows = [];
-      for (const row of rows) {
-        const docRef = await addDoc(collection(db, this._table), {
-          ...row,
-          created_at: row.created_at ?? nowISO(),
-          updated_at: row.updated_at ?? nowISO(),
-        });
-        inserted.push({ id: docRef.id, ...row });
+      // Busca pelo constraint de ID
+      let docId: string | null = null;
+
+      for (const constraint of this.constraints) {
+        if (constraint._queryConstraints?.[0]?.field?.segments?.[0] === 'id') {
+          docId = constraint._queryConstraints[0].value;
+          break;
+        }
       }
-      return { data: inserted, error: null };
-    } catch (e) {
-      console.error("insert error", e);
-      return { data: null, error: e };
+
+      if (!docId) {
+        throw new Error('ID não encontrado para update');
+      }
+
+      const docRef = doc(db, this.tableName, docId);
+      const updateData = {
+        ...payload,
+        updated_at: nowISO(),
+      };
+
+      await setDoc(docRef, updateData, { merge: true });
+
+      const updatedDoc = await getDoc(docRef);
+      return {
+        data: [{ id: updatedDoc.id, ...updatedDoc.data() }],
+        error: null,
+      };
+    } catch (error: any) {
+      console.error('Erro no update:', error);
+      return { data: null, error };
     }
   }
 
-  async update(payload: Record<string, any>): Promise<{ data: Rows | null; error: any }> {
-    try {
-      // We only support updating by id equality in filters OR when payload has id
-      let ids: string[] = [];
-      const idFilter = this._filters.find((f) => f.field === "id" && f.op === "==");
-      if (idFilter) {
-        ids = [String(idFilter.value)];
-      } else if (payload.id) {
-        ids = [String(payload.id)];
-      } else {
-        const sel = await this.select("*");
-        ids = (sel.data ?? []).map((r: any) => r.id);
-      }
-      const updated: Rows = [];
-      for (const id of ids) {
-        const ref = doc(db, this._table, id);
-        await setDoc(ref, { ...payload, updated_at: nowISO() }, { merge: true });
-        const snap = await getDoc(ref);
-        updated.push({ id, ...(snap.data() as any) });
-      }
-      return { data: updated, error: null };
-    } catch (e) {
-      console.error("update error", e);
-      return { data: null, error: e };
-    }
+  delete() {
+    return {
+      eq: (field: string, value: any) => {
+        this.constraints.push(where(field, '==', value));
+        return this.executeDelete();
+      },
+      then: (resolve: any, reject: any) => {
+        return this.executeDelete().then(resolve, reject);
+      },
+    };
   }
 
-  async delete(): Promise<{ data: Rows | null; error: any }> {
+  private async executeDelete(): Promise<{ data: any[] | null; error: any }> {
     try {
-      const idFilter = this._filters.find((f) => f.field === "id" && f.op === "==");
-      if (!idFilter) throw new Error("Delete requires eq('id', ...)");
-      const id = String(idFilter.value);
-      await deleteDoc(doc(db, this._table, id));
-      return { data: [{ id }], error: null };
-    } catch (e) {
-      console.error("delete error", e);
-      return { data: null, error: e };
+      let docId: string | null = null;
+
+      for (const constraint of this.constraints) {
+        if (constraint._queryConstraints?.[0]?.field?.segments?.[0] === 'id') {
+          docId = constraint._queryConstraints[0].value;
+          break;
+        }
+      }
+
+      if (!docId) {
+        throw new Error('ID não encontrado para delete');
+      }
+
+      const docRef = doc(db, this.tableName, docId);
+      await deleteDoc(docRef);
+
+      return { data: [{ id: docId }], error: null };
+    } catch (error: any) {
+      console.error('Erro no delete:', error);
+      return { data: null, error };
     }
   }
 }
 
-// ---- High-level helpers (optional) ----
-export async function listCompanies() {
-  const { data } = await supabase.from("companies").select("*");
-  return (data ?? []) as Company[];
-}
-
-export async function listTransactions(params: {
-  companyId: string;
-  fromDate?: string;
-  toDate?: string;
-  status?: string;
-}) {
-  let qb = supabase.from("transactions").eq("company_id", params.companyId);
-  if (params.status && params.status !== "todos") qb = qb.eq("reconciliation_status", params.status);
-  const res = await qb.select("*");
-  let items = (res.data ?? []) as Transaction[];
-  if (params.fromDate) items = items.filter((i) => i.transaction_date >= params.fromDate!);
-  if (params.toDate) items = items.filter((i) => i.transaction_date <= params.toDate!);
-  items.sort((a, b) => (a.transaction_date < b.transaction_date ? 1 : -1));
-  return items;
-}
-
-// ---- Export supabase-like object ----
+// ==================== SUPABASE INTERFACE ====================
 export const supabase = {
-  from(table: string) {
-    return new QueryBuilder(table);
+  from(tableName: string) {
+    return new FirestoreQueryBuilder(tableName);
   },
 };
 

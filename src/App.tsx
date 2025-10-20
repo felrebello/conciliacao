@@ -4,7 +4,7 @@ import FileUpload from './components/FileUpload';
 import Dashboard from './components/Dashboard';
 import TransactionsTable from './components/TransactionsTable';
 import ConfigPanel from './components/ConfigPanel';
-import { supabase, Company, Transaction } from './lib/supabase';
+import { firestoreService, Company, Transaction } from './lib/firebase';
 import { ParsedTransaction } from './utils/fileParser';
 import {
   reconcileCardTransactions,
@@ -37,12 +37,8 @@ function App() {
 
   const checkSetup = async () => {
     try {
-      const { data: companiesData, error: companiesError } = await supabase
-        .from('companies')
-        .select('*')
-        .order('created_at', { ascending: true });
-
-      if (companiesError) throw companiesError;
+      setLoading(true);
+      const companiesData = await firestoreService.getAllCompanies();
 
       if (companiesData && companiesData.length > 0) {
         setCompanies(companiesData);
@@ -67,44 +63,14 @@ function App() {
 
   const createInitialSetup = async () => {
     try {
-      const { data: newCompany, error } = await supabase
-        .from('companies')
-        .insert([{ name: 'Matriz' }])
-        .select()
-        .single();
-
-      if (error) {
-        console.error('Erro detalhado ao criar empresa:', error);
-
-        let errorMessage = 'Erro ao criar empresa inicial.\n\n';
-        errorMessage += `Código: ${error.code}\n`;
-        errorMessage += `Mensagem: ${error.message}\n`;
-
-        if (error.code === '42P01') {
-          errorMessage += '\n⚠️ A tabela "companies" não existe!\n';
-          errorMessage += 'Abra o arquivo debug-supabase.html no navegador e siga as instruções.';
-        } else if (error.code === '42501') {
-          errorMessage += '\n⚠️ Problema de permissão (RLS)!\n';
-          errorMessage += 'As políticas de acesso precisam ser configuradas no Supabase.';
-        } else {
-          errorMessage += '\n💡 Dica: Abra debug-supabase.html para diagnosticar o problema.';
-        }
-
-        alert(errorMessage);
-        setError(errorMessage);
-        return;
-      }
-
+      const newCompany = await firestoreService.createCompany('Matriz');
       setCompanies([newCompany]);
       setSelectedCompanyId(newCompany.id);
       setSetupComplete(true);
       setActiveTab('config');
-      setError(null);
-    } catch (error: any) {
+    } catch (error) {
       console.error('Erro ao criar setup:', error);
-      const errorMsg = `Erro inesperado: ${error.message || error}`;
-      alert(errorMsg);
-      setError(errorMsg);
+      alert('Erro ao criar empresa inicial. Verifique se o Firebase está configurado corretamente.');
     }
   };
 
@@ -112,26 +78,12 @@ function App() {
     if (!selectedCompanyId) return;
 
     try {
-      let query = supabase
-        .from('transactions')
-        .select('*')
-        .eq('company_id', selectedCompanyId);
-
-      if (dateFilter) {
-        query = query.eq('transaction_date', dateFilter);
-      }
-
-      if (statusFilter && statusFilter !== 'todos') {
-        query = query.eq('reconciliation_status', statusFilter);
-      }
-
-      const { data, error } = await query.order('transaction_date', { ascending: false });
-
-      if (error) throw error;
-
-      if (data) {
-        setTransactions(data);
-      }
+      const data = await firestoreService.getTransactions(
+        selectedCompanyId,
+        dateFilter || undefined,
+        statusFilter
+      );
+      setTransactions(data);
     } catch (error) {
       console.error('Erro ao carregar transações:', error);
     }
@@ -148,51 +100,44 @@ function App() {
 
     try {
       for (const file of files) {
-        const { data: batch, error: batchError } = await supabase
-          .from('batches')
-          .insert([{
-            company_id: selectedCompanyId,
-            filename: file.file.name,
-            file_type: file.file.name.endsWith('.csv') ? 'CSV' : 'XLSX',
-            source_type: file.sourceType,
-            status: 'processing'
-          }])
-          .select()
-          .single();
-
-        if (batchError) throw batchError;
-
-        const transactionsToInsert = parsedTransactions.map(pt => ({
-          batch_id: batch.id,
+        // Criar batch
+        const batch = await firestoreService.createBatch({
           company_id: selectedCompanyId,
-          transaction_date: pt.data,
-          transaction_time: pt.hora,
-          gross_value: pt.valor_bruto,
-          fee_value: pt.taxa,
-          net_value: pt.valor_liquido,
-          payment_method: pt.forma,
-          card_brand: pt.bandeira,
-          nsu: pt.nsu,
-          authorization_code: pt.autorizacao,
-          operator_name: pt.operadora,
-          cashier_id: pt.identificador_caixa,
-          description: pt.descricao,
-          txid: pt.txid,
-          reconciliation_status: 'pendente'
-        }));
+          filename: file.file.name,
+          file_type: file.file.name.endsWith('.csv') ? 'CSV' : 'XLSX',
+          source_type: file.sourceType,
+          status: 'processing',
+          uploaded_at: new Date().toISOString()
+        });
 
-        const { error: transError } = await supabase
-          .from('transactions')
-          .insert(transactionsToInsert);
+        // Inserir transações
+        const transactionPromises = parsedTransactions.map(pt =>
+          firestoreService.createTransaction({
+            batch_id: batch.id,
+            company_id: selectedCompanyId,
+            transaction_date: pt.data,
+            transaction_time: pt.hora,
+            gross_value: pt.valor_bruto,
+            fee_value: pt.taxa,
+            net_value: pt.valor_liquido,
+            payment_method: pt.forma,
+            card_brand: pt.bandeira,
+            nsu: pt.nsu,
+            authorization_code: pt.autorizacao,
+            operator_name: pt.operadora,
+            cashier_id: pt.identificador_caixa,
+            description: pt.descricao,
+            txid: pt.txid,
+            reconciliation_status: 'pendente'
+          })
+        );
 
-        if (transError) throw transError;
+        await Promise.all(transactionPromises);
 
-        const { error: updateError } = await supabase
-          .from('batches')
-          .update({ status: 'completed' })
-          .eq('id', batch.id);
-
-        if (updateError) throw updateError;
+        // Atualizar status do batch
+        await firestoreService.updateBatch(batch.id, { 
+          status: 'completed' 
+        });
       }
 
       await loadTransactions();
@@ -202,7 +147,7 @@ function App() {
       alert(`${parsedTransactions.length} transações importadas com sucesso!`);
     } catch (error) {
       console.error('Erro ao processar arquivos:', error);
-      alert('Erro ao salvar transações no Supabase');
+      alert('Erro ao salvar transações no Firebase');
     }
   };
 
@@ -248,13 +193,13 @@ function App() {
       }
     }
 
+    // Atualizar todas as transações no Firebase
     if (updates.length > 0) {
-      for (const update of updates) {
-        await supabase
-          .from('transactions')
-          .update(update.data)
-          .eq('id', update.id);
-      }
+      await Promise.all(
+        updates.map(update =>
+          firestoreService.updateTransaction(update.id, update.data)
+        )
+      );
     }
 
     setTransactions(updatedTransactions);
@@ -292,9 +237,9 @@ function App() {
               <div className="text-xs text-red-700 space-y-1">
                 <p>Possíveis causas:</p>
                 <ul className="list-disc list-inside ml-2">
-                  <li>Variáveis de ambiente do Supabase não configuradas</li>
-                  <li>Projeto Supabase não inicializado</li>
-                  <li>Regras RLS muito restritivas</li>
+                  <li>Variáveis de ambiente do Firebase não configuradas</li>
+                  <li>Projeto Firebase não inicializado</li>
+                  <li>Regras do Firestore muito restritivas</li>
                 </ul>
               </div>
               <button
@@ -309,9 +254,9 @@ function App() {
           <div className="bg-amber-50 border border-amber-200 rounded-lg p-6 mb-6">
             <h2 className="font-semibold text-amber-900 mb-3">Instruções de Setup:</h2>
             <ol className="list-decimal list-inside space-y-2 text-sm text-amber-800">
-              <li>O banco de dados Supabase já está configurado</li>
+              <li>O Firebase já está configurado</li>
               <li>Clique no botão abaixo para criar a empresa inicial</li>
-              <li>As tabelas serão criadas automaticamente</li>
+              <li>As collections serão criadas automaticamente</li>
             </ol>
           </div>
 
