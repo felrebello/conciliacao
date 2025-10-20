@@ -1,0 +1,9 @@
+data,hora,valor_bruto,taxa,valor_liquido,forma,bandeira,nsu,autorizacao,operadora,caixa,descricao
+2024-01-15,10:30:00,150.00,3.75,146.25,credito,Visa,123456789,ABC123,Cielo,Caixa 01,Venda produto
+2024-01-15,11:45:00,85.50,1.71,83.79,debito,Master,987654321,XYZ789,Rede,Caixa 01,Venda produto
+2024-01-15,14:20:00,200.00,0.00,200.00,pix,,,,,Caixa 02,Transferência PIX,pix123abc
+2024-01-15,15:10:00,50.00,0.00,50.00,dinheiro,,,,,Caixa 01,Pagamento em dinheiro
+2024-01-16,09:15:00,320.00,8.00,312.00,credito,Elo,555666777,DEF456,Stone,Caixa 02,Venda produto
+2024-01-16,10:30:00,120.00,2.40,117.60,debito,Visa,111222333,GHI789,Cielo,Caixa 01,Venda produto
+2024-01-16,13:00:00,75.00,0.00,75.00,pix,,,,,Caixa 02,Transferência PIX,pix456def
+2024-01-16,16:45:00,100.00,0.00,100.00,dinheiro,,,,,Caixa 01,Pagamento em dinheiro
